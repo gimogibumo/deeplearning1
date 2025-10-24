@@ -61,52 +61,59 @@ def iter_samples(train_dir):
             chars = segment_chars(resized, min_w=4)
             yield chars, it['text']
 
-def build_dataset(train_dir, max_samples=5000, use_only_hangul=True, as_images=False):
+def build_dataset(train_dir, max_samples=10000, use_only_hangul=True, as_images=False):
     X_c, y_c, X_v, y_v, X_t, y_t = [], [], [], [], [], []
     c2i, v2i, t2i = build_vocab()
 
+    # 한글-only 라인만 쓸지 여부는 기존대로 유지
+    import re
+    ONLY_HANGUL = re.compile(r'^[가-힣]+$')
+
     n = 0
     for imgs, text in iter_samples(train_dir):
-        if use_only_hangul and not HANGUL_SYLLABLE.match(text):
+        if use_only_hangul and not ONLY_HANGUL.match(text):
             continue
-        jamo = text_to_jamo_triplets(text)
-        if not imgs or not jamo: 
+
+        # ★ 음절 단위 자모 리스트
+        sylls = text_to_syllable_jamo_list(text)
+        if not imgs or not sylls:
             continue
-        m = min(len(imgs), len(jamo))
+
+        # ★ 문자 이미지 i ↔ 음절 i 를 1:1로 맞춤
+        m = min(len(imgs), len(sylls))
         for i in range(m):
-            kind, token = jamo[i]
-            if as_images:
-                feat = imgs[i]  # (32,32) float
-            else:
-                feat = tiny_hog(imgs[i])  # (D,)
-            if kind == 'C' and token in c2i:
-                X_c.append(feat); y_c.append(c2i[token])
-            elif kind == 'V' and token in v2i:
-                X_v.append(feat); y_v.append(v2i[token])
-            elif kind == 'T' and token in t2i:
-                X_t.append(feat); y_t.append(t2i[token])
+            sj = sylls[i]
+            if sj is None:
+                continue
+            c_tok, v_tok, t_tok = sj
+
+            feat = imgs[i] if as_images else tiny_hog(imgs[i])
+
+            if c_tok in c2i:
+                X_c.append(feat); y_c.append(c2i[c_tok])
+            if v_tok in v2i:
+                X_v.append(feat); y_v.append(v2i[v_tok])
+            if (t_tok is not None) and (t_tok in t2i):
+                X_t.append(feat); y_t.append(t2i[t_tok])
+
         n += 1
         if n >= max_samples:
             break
 
     def to_np_feats(X, y, D=128):
-        if X:
-            return np.stack(X,0).astype(np.float32), np.array(y, dtype=np.int64)
+        if X: return np.stack(X,0).astype(np.float32), np.array(y, dtype=np.int64)
         return np.zeros((0,D), dtype=np.float32), np.zeros((0,), dtype=np.int64)
 
     def to_np_imgs(X, y):
         if X:
-            arr = np.stack(X,0).astype(np.float32)  # (N,32,32)
-            arr = arr[:, None, :, :]                # add channel dim
+            arr = np.stack(X,0).astype(np.float32)
+            arr = arr[:, None, :, :]
             return arr, np.array(y, dtype=np.int64)
         return np.zeros((0,1,32,32), dtype=np.float32), np.zeros((0,), dtype=np.int64)
 
-    if as_images:
-        to_np = to_np_imgs
-    else:
-        to_np = to_np_feats
-
+    to_np = to_np_imgs if as_images else to_np_feats
     return (to_np(X_c,y_c), to_np(X_v,y_v), to_np(X_t,y_t))
+
 
 def kfold_indices(n, k=5, seed=42):
     rng = np.random.default_rng(seed)
@@ -160,8 +167,30 @@ def eval_cnn(model, X, y):
     pred = np.argmax(logits, axis=1)
     return float((pred==y).mean()) if len(y)>0 else 0.0
 
+def text_to_syllable_jamo_list(text):
+    """
+    텍스트를 '음절 단위' 리스트로 변환.
+    각 원소는 (초성, 중성, 종성 or None), 한글 아니면 None.
+    예) '각가' -> [('ᄀ','ᅡ','ᆨ'), ('ᄀ','ᅡ',None)]
+    """
+    lst = []
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            c, v, t = decompose_korean_char(ch)
+            t = t if t != '' else None
+            lst.append((c, v, t))
+        else:
+            lst.append(None)
+    return lst
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--epochs', type=int, default=12)  # 에폭 수
+    parser.add_argument('--lr', type=float, default=5e-3)  # 학습률
+    parser.add_argument('--wd', type=float, default=5e-4)  # L2 weight decay
+    parser.add_argument('--batch', type=int, default=256)  # 배치 크기
     parser.add_argument('--mode', choices=['inspect','cv','fit'], default='inspect')
     parser.add_argument('--train_dir', type=str, required=True)
     parser.add_argument('--folds', type=int, default=5)
@@ -193,7 +222,8 @@ def main():
                 n = len(X); split = int(n*0.8)
                 Xtr, Ytr = X[:split], y[:split]
                 Xva, Yva = X[split:], y[split:]
-                m = train_cnn(Xtr, Ytr, C, epochs=3, lr=1e-2, wd=1e-4, batch=64)
+                m = train_cnn(Xtr, Ytr, C,
+                              epochs=args.epochs, lr=args.lr, wd=args.wd, batch=args.batch)
                 acc = eval_cnn(m, Xva, Yva)
                 print(f"[CV {name}] holdout acc={acc:.3f}")
     elif args.mode == 'fit':
@@ -209,13 +239,13 @@ def main():
         else:
             # Save CNN params as a dict of arrays
             if len(Xc):
-                m = train_cnn(Xc,yc,len(CHOSEONG),epochs=5,lr=1e-2,wd=1e-4,batch=64)
+                m = train_cnn(Xc,yc,len(CHOSEONG),epochs=args.epochs, lr=args.lr, wd=args.wd, batch=args.batch)
                 pack['C_c1_W']=m.c1.W; pack['C_c1_b']=m.c1.b; pack['C_c2_W']=m.c2.W; pack['C_c2_b']=m.c2.b; pack['C_fc_W']=m.fc.W; pack['C_fc_b']=m.fc.b
             if len(Xv):
-                m = train_cnn(Xv,yv,len(JUNGSEONG),epochs=5,lr=1e-2,wd=1e-4,batch=64)
+                m = train_cnn(Xv,yv,len(JUNGSEONG),epochs=args.epochs, lr=args.lr, wd=args.wd, batch=args.batch)
                 pack['V_c1_W']=m.c1.W; pack['V_c1_b']=m.c1.b; pack['V_c2_W']=m.c2.W; pack['V_c2_b']=m.c2.b; pack['V_fc_W']=m.fc.W; pack['V_fc_b']=m.fc.b
             if len(Xt):
-                m = train_cnn(Xt,yt,len(JONGSEONG)-1,epochs=5,lr=1e-2,wd=1e-4,batch=64)
+                m = train_cnn(Xt,yt,len(JONGSEONG)-1,epochs=args.epochs, lr=args.lr, wd=args.wd, batch=args.batch)
                 pack['T_c1_W']=m.c1.W; pack['T_c1_b']=m.c1.b; pack['T_c2_W']=m.c2.W; pack['T_c2_b']=m.c2.b; pack['T_fc_W']=m.fc.W; pack['T_fc_b']=m.fc.b
         np.savez(out, **pack)
         print(f"[fit] saved -> {out}")
